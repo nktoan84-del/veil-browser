@@ -1,0 +1,52 @@
+# Veil Browser Core Cosmetic Filters (CSS selectors to collapse empty ad slots)
+# Format: ##selector (generic) or domain.com##selector (site-specific)
+
+##ins.adsbygoogle
+##.adsbygoogle
+##div[id^="google_ads_iframe"]
+##div[id^="div-gpt-ad"]
+##iframe[id^="google_ads_iframe"]
+##iframe[src*="doubleclick.net"]
+##iframe[src*="googlesyndication.com"]
+##iframe[src*="amazon-adsystem.com"]
+##iframe[src*="taboola.com"]
+##iframe[src*="outbrain.com"]
+##.ad-container
+##.ad-wrapper
+##.ad-slot
+##.ad-banner
+##.ad-leaderboard
+##.ad-sidebar
+##.ad-placeholder
+##.ads-container
+##.adsbox
+##.advertisement
+##.advert-container
+##.sponsored-ad
+##.sponsored-post
+##.taboola-container
+##[id^="taboola-"]
+##.OUTBRAIN
+##[data-ad-slot]
+##[data-ad-client]
+##[data-google-query-id]
+##[aria-label="Advertisement"]
+##[aria-label="Sponsored"]
+##aside[class*="ad-"]
+##section[class*="ad-banner"]
+
+# Site-specific cosmetic cleanup
+youtube.com##ytd-ad-slot-renderer
+youtube.com##ytm-promoted-sparkles-web-renderer
+youtube.com##ytm-promoted-video-renderer
+youtube.com##.ad-showing .video-ads
+youtube.com##.ytp-ad-overlay-container
+reddit.com##shreddit-ad-post
+reddit.com##.promotedlink
+x.com##[data-testid="placementTracking"]
+twitter.com##[data-testid="placementTracking"]
+duckduckgo.com##.results--ads
+bing.com##li.b_ad
+google.com###tads
+google.com###tadsb
+google.com##.commercial-unit-desktop-top

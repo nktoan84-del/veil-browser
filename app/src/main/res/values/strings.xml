@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Veil Browser</string>
+    <string name="notification_channel_session">Active Browsing Session</string>
+    <string name="notification_channel_session_desc">Pinned shortcut to erase your browsing session with one tap.</string>
+    <string name="notification_session_title">Veil browsing session active</string>
+    <string name="notification_session_text">Tap to erase all tabs, cookies, cache, and history.</string>
+</resources>
