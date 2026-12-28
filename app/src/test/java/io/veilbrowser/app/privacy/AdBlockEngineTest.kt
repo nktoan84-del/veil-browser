@@ -1,5 +1,6 @@
 package io.veilbrowser.app.privacy
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -20,7 +21,10 @@ class AdBlockEngineTest {
                 "@@||safe.ads.network.org^",
                 "/pagead/\$third-party",
                 "/cdn-cgi/rum",
+                "/videoplayback*&ctier=l",
                 "##.ad-slot",
+                "##div:-abp-has(.sponsored)",
+                "##div:has-text(Sponsored)",
                 "youtube.com##ytd-ad-slot-renderer"
             )
         )
@@ -66,7 +70,7 @@ class AdBlockEngineTest {
             ).blocked
         )
 
-        // URL path rules
+        // URL path & wildcard rules
         assertTrue(
             engine.shouldBlock(
                 requestUrl = "https://other.com/pagead/show.js",
@@ -88,6 +92,13 @@ class AdBlockEngineTest {
                 isMainFrame = false
             ).blocked
         )
+        assertTrue(
+            engine.shouldBlock(
+                requestUrl = "https://rr1---sn.googlevideo.com/videoplayback?expire=1&ctier=L&id=1",
+                pageUrl = "https://m.youtube.com/watch?v=abc",
+                isMainFrame = false
+            ).blocked
+        )
 
         // Main frame is never blocked by subresource filter rules
         assertFalse(
@@ -98,14 +109,60 @@ class AdBlockEngineTest {
             ).blocked
         )
 
-        // Cosmetic CSS generation includes generic + matching domain rules
+        // Cosmetic CSS includes standard selectors and strips unsupported ABP/uBO pseudo-classes
         val ytCss = engine.buildCosmeticCss("m.youtube.com")
         assertTrue(ytCss.contains(".ad-slot"))
         assertTrue(ytCss.contains("ytd-ad-slot-renderer"))
+        assertFalse(ytCss.contains(":-abp-has"))
+        assertFalse(ytCss.contains(":has-text"))
 
         val otherCss = engine.buildCosmeticCss("wikipedia.org")
         assertTrue(otherCss.contains(".ad-slot"))
         assertFalse(otherCss.contains("ytd-ad-slot-renderer"))
+    }
+
+    @Test
+    fun extractsHostAndBlocksRealAdUrlsWithUnescapedQueryCharacters() {
+        val trickyGoogleAdUrl =
+            "https://googleads.g.doubleclick.net/pagead/ads?client=ca-pub-123&format=320x100&u_tz=420&url=https://site.vn/a|b&extra={foo:[1,2]}^bar"
+        assertEquals("googleads.g.doubleclick.net", AdBlockEngine.extractHost(trickyGoogleAdUrl))
+
+        val engine = AdBlockEngine()
+        engine.loadRuleLines(sequenceOf("doubleclick.net"))
+        assertTrue(
+            engine.shouldBlock(
+                requestUrl = trickyGoogleAdUrl,
+                pageUrl = "https://vnexpress.net/",
+                isMainFrame = false
+            ).blocked
+        )
+    }
+
+    @Test
+    fun subdomainHeuristicsCatchUnlistedAdAndTelemetryHostsSafely() {
+        val engine = AdBlockEngine()
+        assertTrue(
+            engine.shouldBlock(
+                requestUrl = "https://ads.random-vietnam-news.vn/banner.js",
+                pageUrl = "https://random-vietnam-news.vn/",
+                isMainFrame = false
+            ).blocked
+        )
+        assertTrue(
+            engine.shouldBlock(
+                requestUrl = "https://telemetry.someapp.io/v1/send",
+                pageUrl = "https://someapp.io/",
+                isMainFrame = false
+            ).blocked
+        )
+        // Must NOT false-positive on normal subdomains like login.example.com
+        assertFalse(
+            engine.shouldBlock(
+                requestUrl = "https://login.example.com/auth.js",
+                pageUrl = "https://example.com/",
+                isMainFrame = false
+            ).blocked
+        )
     }
 
     @Test
@@ -116,7 +173,7 @@ class AdBlockEngineTest {
     }
 
     @Test
-    fun bundledCoreAssetsLoadCleanlyAndBlockKnownTrackers() {
+    fun bundledCoreAssetsLoadCleanlyAndBlockGlobalAndVietnameseTrackers() {
         val assetsDir = File("src/main/assets/filters")
         if (!assetsDir.exists()) return
         val engine = AdBlockEngine()
@@ -125,20 +182,24 @@ class AdBlockEngineTest {
         val stats = engine.loadRules(streams)
         streams.forEach { it.close() }
 
-        assertTrue("Expected > 200 core rules, got ${stats.totalRules}", stats.totalRules > 200)
-        assertTrue(
-            engine.shouldBlock(
-                "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
-                "https://example.com/",
-                isMainFrame = false
-            ).blocked
+        assertTrue("Expected > 400 core rules, got ${stats.totalRules}", stats.totalRules > 400)
+
+        val mustBlock = listOf(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://googleads.g.doubleclick.net/pagead/ads?adk=1&u=a|b{c}",
+            "https://www.google-analytics.com/g/collect?v=2",
+            "https://admicro1.vcmedia.vn/core/admcore.js",
+            "https://st.eclick.vn/v1/banner.js",
+            "https://api.adtima.vn/v2/ad?slot=1",
+            "https://jsc.mgid.com/t/e/test.js",
+            "https://imasdk.googleapis.com/js/sdkloader/ima3.js",
+            "https://cdn.ampproject.org/v0/amp-ad-0.1.js"
         )
-        assertTrue(
-            engine.shouldBlock(
-                "https://www.google-analytics.com/g/collect?v=2",
-                "https://example.com/",
-                isMainFrame = false
-            ).blocked
-        )
+        for (url in mustBlock) {
+            assertTrue(
+                "Expected bundled rules to block $url",
+                engine.shouldBlock(url, "https://vnexpress.net/", isMainFrame = false).blocked
+            )
+        }
     }
 }

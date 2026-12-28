@@ -1,13 +1,8 @@
 package io.veilbrowser.app.privacy
 
 /**
- * Balanced, site-compatible anti-fingerprinting and privacy hardening scripts injected into pages.
- *
- * Goals:
- * - Signal Global Privacy Control (GPC) and Do Not Track in JS
- * - Prevent WebRTC local/public IP enumeration leaks
- * - Disable hardware/sensor telemetry APIs (Battery, DeviceMotion/Orientation sensors, AmbientLight)
- * - Inject cosmetic CSS to collapse empty ad placeholders without breaking page layout
+ * Balanced, site-compatible anti-fingerprinting, cosmetic CSS injection, and dynamic ad cleaner
+ * scripts injected into pages (preferring WebViewCompat.addDocumentStartJavaScript when available).
  */
 object AntiFingerprintScripts {
 
@@ -88,7 +83,60 @@ object AntiFingerprintScripts {
     """
 
     /**
-     * Wraps raw cosmetic CSS in a safe JS snippet that inserts/updates `<style id="veil-cosmetic">`.
+     * Lightweight runtime ad cleaner for SPAs and video players (e.g., YouTube mobile)
+     * where ad containers or in-player ad overlays are injected dynamically after page load.
+     */
+    const val DYNAMIC_AD_CLEANER_SCRIPT: String = """
+        (function() {
+          if (window.__veilAdCleaner) return;
+          Object.defineProperty(window, '__veilAdCleaner', { value: true, configurable: false });
+
+          // Stub common global ad/anti-adblock variables safely without breaking pages
+          try {
+            var noop = function() {};
+            if (typeof window.adsbygoogle === 'undefined') {
+              window.adsbygoogle = { loaded: true, push: noop };
+            }
+          } catch (_) {}
+
+          var host = (location && location.hostname) ? location.hostname.toLowerCase() : '';
+          var isYouTube = host === 'youtube.com' || host.endsWith('.youtube.com');
+
+          if (isYouTube) {
+            var skipYouTubeAds = function() {
+              try {
+                var player = document.querySelector('.html5-video-player');
+                if (player && player.classList.contains('ad-showing')) {
+                  var video = player.querySelector('video');
+                  if (video && isFinite(video.duration) && video.duration > 0) {
+                    video.muted = true;
+                    video.currentTime = video.duration;
+                  }
+                  var skipBtn = document.querySelector(
+                    '.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button, button[class*="skip"]'
+                  );
+                  if (skipBtn) skipBtn.click();
+                }
+                var overlays = document.querySelectorAll(
+                  'ytm-promoted-sparkles-web-renderer, ytm-promoted-video-renderer, ytd-ad-slot-renderer, ad-slot-renderer, .ytp-ad-overlay-close-button'
+                );
+                for (var i = 0; i < overlays.length; i++) {
+                  if (overlays[i].classList && overlays[i].classList.contains('ytp-ad-overlay-close-button')) {
+                    overlays[i].click();
+                  } else {
+                    overlays[i].style.setProperty('display', 'none', 'important');
+                  }
+                }
+              } catch (_) {}
+            };
+
+            setInterval(skipYouTubeAds, 600);
+          }
+        })();
+    """
+
+    /**
+     * Wraps chunked cosmetic CSS in a safe JS snippet that inserts/updates `<style id="veil-cosmetic">`.
      */
     fun buildCosmeticInjectionScript(css: String): String {
         if (css.isBlank()) return ""
@@ -108,7 +156,9 @@ object AntiFingerprintScripts {
                   el.type = 'text/css';
                   (document.head || document.documentElement).appendChild(el);
                 }
-                el.textContent = '$escaped';
+                if (el.textContent !== '$escaped') {
+                  el.textContent = '$escaped';
+                }
               } catch (_) {}
             })();
         """.trimIndent()

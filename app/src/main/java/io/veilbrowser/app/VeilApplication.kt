@@ -1,6 +1,10 @@
 package io.veilbrowser.app
 
 import android.app.Application
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import io.veilbrowser.app.network.ProxyManager
 import io.veilbrowser.app.network.SafeDownloadManager
 import io.veilbrowser.app.privacy.AdBlockEngine
@@ -9,6 +13,7 @@ import io.veilbrowser.app.privacy.SessionWiper
 import io.veilbrowser.app.service.SessionLifecycleService
 import io.veilbrowser.app.storage.BookmarksRepository
 import io.veilbrowser.app.storage.SettingsRepository
+import io.veilbrowser.app.webview.VeilWebViewClient
 import io.veilbrowser.app.webview.WebViewPool
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -57,10 +62,17 @@ class VeilApplication : Application() {
 
         SessionLifecycleService.createNotificationChannel(this)
 
+        // Load bundled core filters synchronously (<30ms, 0 network calls) so the very first
+        // WebView request is already protected before any Activity renders.
+        filterUpdater.loadBundledFiltersSync()
+
+        // Intercept Service Worker network fetches (YouTube, SPAs, modern news sites)
+        configureServiceWorkerBlocker()
+
         // Apply configured proxy (if any) without making network calls
         ProxyManager.apply(settingsRepository.settings.value.proxyConfig)
 
-        // Load bundled offline filters immediately on background thread (0 network calls)
+        // Merge any previously cached community lists asynchronously
         appScope.launch {
             filterUpdater.loadLocalFilters()
 
@@ -76,6 +88,30 @@ class VeilApplication : Application() {
                     settingsRepository.update { it.copy(lastFilterUpdateEpochMs = System.currentTimeMillis()) }
                 }
             }
+        }
+    }
+
+    private fun configureServiceWorkerBlocker() {
+        runCatching {
+            val controller = ServiceWorkerController.getInstance()
+            controller.serviceWorkerWebSettings.apply {
+                allowFileAccess = false
+                allowContentAccess = false
+            }
+            controller.setServiceWorkerClient(object : ServiceWorkerClient() {
+                override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                    if (!settingsRepository.settings.value.adBlockEnabledByDefault) return null
+                    val url = request.url?.toString() ?: return null
+                    val referer = request.requestHeaders?.get("Referer")
+                        ?: request.requestHeaders?.get("referer")
+                    val decision = adBlockEngine.shouldBlock(
+                        requestUrl = url,
+                        pageUrl = referer,
+                        isMainFrame = request.isForMainFrame
+                    )
+                    return if (decision.blocked) VeilWebViewClient.blockedNetworkResponse() else null
+                }
+            })
         }
     }
 

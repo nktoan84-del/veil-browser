@@ -5,7 +5,9 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileWriter
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -19,8 +21,9 @@ data class FilterUpdateResult(
 /**
  * Zero-telemetry FOSS filter list manager & updater.
  *
- * - On startup, loads bundled offline assets + any previously downloaded local filter cache
- *   with ZERO network requests.
+ * - On startup, loads bundled offline assets synchronously (<30ms, ZERO network calls)
+ *   so the very first page load is already protected.
+ * - Optionally merges previously downloaded community lists from app-private storage.
  * - Network updates run ONLY when explicitly invoked by the user (or when the user opts
  *   into Wi-Fi-only periodic updates).
  */
@@ -35,10 +38,26 @@ class FilterUpdater(
         get() = File(filterDir, "community_filters.txt")
 
     /**
+     * Synchronously loads the bundled offline core lists so AdBlockEngine is never empty
+     * when the first WebView request fires.
+     */
+    fun loadBundledFiltersSync(): FilterStats {
+        val streams = ArrayList<InputStream>(BUNDLED_ASSETS.size)
+        return try {
+            BUNDLED_ASSETS.forEach { assetPath ->
+                streams.add(context.assets.open(assetPath))
+            }
+            engine.loadRules(streams)
+        } finally {
+            streams.forEach { runCatching { it.close() } }
+        }
+    }
+
+    /**
      * Loads bundled core filters + any locally cached community list without touching the network.
      */
     suspend fun loadLocalFilters(): FilterStats = withContext(Dispatchers.IO) {
-        val streams = ArrayList<InputStream>()
+        val streams = ArrayList<InputStream>(BUNDLED_ASSETS.size + 1)
         try {
             BUNDLED_ASSETS.forEach { assetPath ->
                 streams.add(context.assets.open(assetPath))
@@ -53,8 +72,8 @@ class FilterUpdater(
     }
 
     /**
-     * Fetches up-to-date FOSS filter lists directly from public community sources, validates
-     * non-empty content, atomically persists to app-private storage, and hot-reloads the engine.
+     * Fetches up-to-date FOSS filter lists directly from public community sources, streams them
+     * safely to disk to keep memory usage low, atomically swaps the cache, and hot-reloads the engine.
      */
     suspend fun updateFromCommunitySources(requireWifi: Boolean = false): FilterUpdateResult =
         withContext(Dispatchers.IO) {
@@ -65,30 +84,28 @@ class FilterUpdater(
                 )
             }
 
-            val combined = StringBuilder()
+            val tempFile = File(filterDir, "community_filters.tmp")
             var fetchedSources = 0
 
-            for (source in COMMUNITY_SOURCES) {
-                val content = fetchText(source.url)
-                if (content != null && content.length > 256) {
-                    combined.append("# Source: ").append(source.name).append('\n')
-                    combined.append(content).append('\n')
-                    fetchedSources++
+            BufferedWriter(FileWriter(tempFile, Charsets.UTF_8)).use { writer ->
+                for (source in COMMUNITY_SOURCES) {
+                    val written = streamSourceToWriter(source, writer)
+                    if (written) {
+                        fetchedSources++
+                    }
                 }
             }
 
-            if (fetchedSources == 0) {
+            if (fetchedSources == 0 || !tempFile.exists() || tempFile.length() < 256L) {
+                runCatching { tempFile.delete() }
                 return@withContext FilterUpdateResult(
                     success = false,
                     message = "Could not reach filter sources. Using offline core filters."
                 )
             }
 
-            // Atomic write to prevent corrupting filter cache on interruption
-            val tempFile = File(filterDir, "community_filters.tmp")
-            tempFile.writeText(combined.toString(), Charsets.UTF_8)
             if (!tempFile.renameTo(cachedListFile)) {
-                cachedListFile.writeText(combined.toString(), Charsets.UTF_8)
+                tempFile.copyTo(cachedListFile, overwrite = true)
                 tempFile.delete()
             }
 
@@ -109,35 +126,35 @@ class FilterUpdater(
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
-    private fun fetchText(urlString: String): String? {
+    private fun streamSourceToWriter(source: FilterSource, writer: BufferedWriter): Boolean {
         var connection: HttpURLConnection? = null
         return try {
-            val url = URL(urlString)
+            val url = URL(source.url)
             connection = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 10_000
-                readTimeout = 15_000
+                readTimeout = 20_000
                 instanceFollowRedirects = true
                 useCaches = false
                 setRequestProperty("User-Agent", "VeilBrowser-FilterUpdater/1.0")
             }
             if (connection.responseCode == HttpURLConnection.HTTP_OK) {
-                // Guard against runaway downloads (> 8 MB per list)
+                writer.write("# Source: ${source.name}\n")
+                var totalChars = 0
                 connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                    val sb = StringBuilder()
-                    var totalChars = 0
                     var line = reader.readLine()
-                    while (line != null && totalChars < MAX_LIST_CHARS) {
-                        sb.append(line).append('\n')
+                    while (line != null && totalChars < MAX_CHARS_PER_LIST) {
+                        writer.write(line)
+                        writer.write('\n'.code)
                         totalChars += line.length + 1
                         line = reader.readLine()
                     }
-                    sb.toString()
                 }
+                totalChars > 256
             } else {
-                null
+                false
             }
         } catch (_: Exception) {
-            null
+            false
         } finally {
             connection?.disconnect()
         }
@@ -146,7 +163,7 @@ class FilterUpdater(
     private data class FilterSource(val name: String, val url: String)
 
     companion object {
-        private const val MAX_LIST_CHARS = 4_000_000
+        private const val MAX_CHARS_PER_LIST = 5_000_000
 
         private val BUNDLED_ASSETS = listOf(
             "filters/core_domains.txt",
@@ -165,8 +182,16 @@ class FilterUpdater(
                 url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/light.txt"
             ),
             FilterSource(
+                name = "EasyList",
+                url = "https://easylist.to/easylist/easylist.txt"
+            ),
+            FilterSource(
                 name = "EasyPrivacy",
                 url = "https://easylist.to/easylist/easyprivacy.txt"
+            ),
+            FilterSource(
+                name = "ABPVN (Vietnamese Filter List)",
+                url = "https://raw.githubusercontent.com/abpvn/abpvn/master/filter/abpvn.txt"
             )
         )
     }

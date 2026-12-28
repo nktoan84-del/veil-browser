@@ -532,13 +532,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
     }
 
-    override fun onNavigationStarted(tabId: String, url: String, isSecure: Boolean) {
+    override fun onNavigationStarted(tabId: String, url: String, isSecure: Boolean, resetBlocked: Boolean) {
         updateTab(tabId) {
             it.copy(
                 url = url,
                 isLoading = true,
                 isSecureConnection = isSecure,
-                pendingHttpWarningUrl = null
+                pendingHttpWarningUrl = null,
+                blockedCount = if (resetBlocked) 0 else it.blockedCount,
+                recentBlocked = if (resetBlocked) emptyList() else it.recentBlocked
             )
         }
     }

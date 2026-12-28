@@ -18,13 +18,12 @@ import io.veilbrowser.app.privacy.HttpsDecision
 import io.veilbrowser.app.privacy.HttpsOnlyGuard
 import io.veilbrowser.app.privacy.IntentGuardDecision
 import io.veilbrowser.app.privacy.UrlSanitizer
-import java.io.ByteArrayInputStream
 import java.util.concurrent.ConcurrentHashMap
 
 interface VeilWebViewCallbacks {
     fun getSettings(): BrowserSettings
     fun getShield(tabId: String): ShieldState
-    fun onNavigationStarted(tabId: String, url: String, isSecure: Boolean)
+    fun onNavigationStarted(tabId: String, url: String, isSecure: Boolean, resetBlocked: Boolean)
     fun onNavigationFinished(tabId: String, url: String, title: String?, canGoBack: Boolean, canGoForward: Boolean)
     fun onResourceBlocked(tabId: String, host: String, rule: String)
     fun onHttpOnlyWarning(tabId: String, httpUrl: String)
@@ -34,12 +33,12 @@ interface VeilWebViewCallbacks {
 
 /**
  * Security-first WebViewClient enforcing:
- * 1. Lock-free Ad/Tracker/Telemetry blocking in shouldInterceptRequest
+ * 1. Lock-free Ad/Tracker/Telemetry blocking in shouldInterceptRequest with true network abort
  * 2. Tracking URL parameter stripping & redirector unwrapping
  * 3. HTTPS-Only auto-upgrade with clear warning interstitial on upgrade failure
- * 4. External Intent confirmation guard
+ * 4. External Intent confirmation guard & forced background ad-redirect blocking
  * 5. Strict TLS/SSL certificate rejection (never auto-proceeds)
- * 6. Anti-fingerprinting & cosmetic CSS injection
+ * 6. Anti-fingerprinting, dynamic ad-cleaner, and chunked cosmetic CSS injection
  */
 class VeilWebViewClient(
     private val tabId: String,
@@ -50,6 +49,9 @@ class VeilWebViewClient(
     @Volatile
     private var currentPageUrl: String? = null
 
+    @Volatile
+    private var lastStartedHost: String? = null
+
     // Tracks pending HTTPS-Only upgrade attempts: upgradedHttpsUrl -> originalHttpUrl
     private val pendingHttpsUpgrades = ConcurrentHashMap<String, String>()
 
@@ -57,19 +59,30 @@ class VeilWebViewClient(
         view: WebView,
         request: WebResourceRequest
     ): WebResourceResponse? {
+        val url = request.url?.toString() ?: return null
+
+        // Track main-frame URL immediately on the IO thread BEFORE subresources fire
+        if (request.isForMainFrame) {
+            currentPageUrl = url
+            return null
+        }
+
         val shield = callbacks.getShield(tabId)
         if (!shield.adBlockEnabled) return null
 
-        val url = request.url?.toString() ?: return null
+        val effectivePageUrl = currentPageUrl
+            ?: request.requestHeaders?.get("Referer")
+            ?: request.requestHeaders?.get("referer")
+
         val decision = adBlockEngine.shouldBlock(
             requestUrl = url,
-            pageUrl = currentPageUrl,
-            isMainFrame = request.isForMainFrame
+            pageUrl = effectivePageUrl,
+            isMainFrame = false
         )
         if (decision.blocked) {
             val host = AdBlockEngine.extractHost(url) ?: url
             callbacks.onResourceBlocked(tabId, host, decision.matchedRule ?: "filter")
-            return emptyBlockedResponse()
+            return blockedNetworkResponse()
         }
         return null
     }
@@ -87,13 +100,27 @@ class VeilWebViewClient(
             IntentGuardDecision.AllowInWebView -> Unit
         }
 
-        // 2. Sanitize tracking parameters & unwrap click redirectors
+        // 2. Block unprompted script-triggered redirects to ad/popunder domains
+        val shield = callbacks.getShield(tabId)
+        if (shield.adBlockEnabled && !request.hasGesture()) {
+            val redirectDecision = adBlockEngine.shouldBlock(
+                requestUrl = rawUrl,
+                pageUrl = currentPageUrl,
+                isMainFrame = false
+            )
+            if (redirectDecision.blocked) {
+                val host = AdBlockEngine.extractHost(rawUrl) ?: rawUrl
+                callbacks.onResourceBlocked(tabId, host, redirectDecision.matchedRule ?: "ad-redirect")
+                return true
+            }
+        }
+
+        // 3. Sanitize tracking parameters & unwrap click redirectors
         val sanitized = UrlSanitizer.sanitize(rawUrl)
         val cleanUrl = sanitized.url
 
-        // 3. Enforce HTTPS-Only mode
+        // 4. Enforce HTTPS-Only mode
         val settings = callbacks.getSettings()
-        val shield = callbacks.getShield(tabId)
         when (val httpsDecision = HttpsOnlyGuard.evaluate(cleanUrl, settings.httpsOnlyEnabled, shield.allowedHttpHosts)) {
             is HttpsDecision.Upgrade -> {
                 pendingHttpsUpgrades[httpsDecision.upgradedUrl] = httpsDecision.originalHttpUrl
@@ -119,10 +146,13 @@ class VeilWebViewClient(
     override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
         super.onPageStarted(view, url, favicon)
         if (url != null) {
+            val newHost = AdBlockEngine.extractHost(url)
+            val resetBlocked = lastStartedHost != null && newHost != lastStartedHost
+            lastStartedHost = newHost
             currentPageUrl = url
             val isSecure = url.startsWith("https://", ignoreCase = true) ||
                 url.startsWith("about:", ignoreCase = true)
-            callbacks.onNavigationStarted(tabId, url, isSecure)
+            callbacks.onNavigationStarted(tabId, url, isSecure, resetBlocked)
         }
         injectHardeningAndCosmetics(view, url)
     }
@@ -191,6 +221,7 @@ class VeilWebViewClient(
         }
 
         if (shield.adBlockEnabled) {
+            view.evaluateJavascript(AntiFingerprintScripts.DYNAMIC_AD_CLEANER_SCRIPT, null)
             val host = url?.let { AdBlockEngine.extractHost(it) }
             val css = adBlockEngine.buildCosmeticCss(host)
             val script = AntiFingerprintScripts.buildCosmeticInjectionScript(css)
@@ -200,17 +231,15 @@ class VeilWebViewClient(
         }
     }
 
-    private fun emptyBlockedResponse(): WebResourceResponse {
-        return WebResourceResponse(
-            "text/plain",
-            "utf-8",
-            200,
-            "OK",
-            mapOf(
-                "Cache-Control" to "no-store",
-                "X-Veil-Blocked" to "1"
-            ),
-            ByteArrayInputStream(ByteArray(0))
-        )
+    companion object {
+        /**
+         * Returns a null-stream WebResourceResponse which causes Chromium Android WebView
+         * to abort the request with a network error (net::ERR_FAILED).
+         *
+         * Unlike returning HTTP 200 OK, this properly triggers script/image onerror handlers,
+         * rejects fetch()/XHR calls to ad/tracker servers, and prevents broken ad scripts
+         * from reporting successful loads.
+         */
+        fun blockedNetworkResponse(): WebResourceResponse = WebResourceResponse(null, null, null)
     }
 }

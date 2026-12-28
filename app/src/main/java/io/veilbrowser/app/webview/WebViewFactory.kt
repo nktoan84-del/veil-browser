@@ -6,13 +6,18 @@ import android.os.Build
 import android.webkit.CookieManager
 import android.webkit.WebSettings
 import android.webkit.WebView
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import io.veilbrowser.app.model.BrowserSettings
 import io.veilbrowser.app.model.ShieldState
+import io.veilbrowser.app.privacy.AntiFingerprintScripts
+import java.util.WeakHashMap
 
 /**
- * Creates privacy-hardened Android System WebView instances.
+ * Creates privacy-hardened Android System WebView instances and attaches document-start
+ * anti-fingerprinting and dynamic ad-cleaner scripts via AndroidX WebKit.
  */
 object WebViewFactory {
 
@@ -27,6 +32,8 @@ object WebViewFactory {
         "Sec-GPC" to "1",
         "DNT" to "1"
     )
+
+    private val attachedScripts = WeakHashMap<WebView, MutableList<ScriptHandler>>()
 
     @SuppressLint("SetJavaScriptEnabled")
     fun create(
@@ -93,8 +100,53 @@ object WebViewFactory {
             WebSettingsCompat.setAlgorithmicDarkeningAllowed(ws, browserSettings.forceWebDark)
         }
 
+        // Register true document-start JS hooks (runs before any page script in all frames)
+        syncDocumentStartScripts(webView, browserSettings, shield)
+
         // Disable WebView debugging in release builds
         WebView.setWebContentsDebuggingEnabled(false)
+    }
+
+    private fun syncDocumentStartScripts(
+        webView: WebView,
+        browserSettings: BrowserSettings,
+        shield: ShieldState
+    ) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_JAVASCRIPT)) {
+            return
+        }
+        val existing = attachedScripts.remove(webView)
+        existing?.forEach { handler -> runCatching { handler.remove() } }
+
+        if (!shield.javascriptEnabled) return
+
+        val handlers = ArrayList<ScriptHandler>(2)
+        val allOrigins = setOf("*")
+        if (browserSettings.antiFingerprintEnabled) {
+            runCatching {
+                handlers.add(
+                    WebViewCompat.addDocumentStartJavaScript(
+                        webView,
+                        AntiFingerprintScripts.HARDENING_SCRIPT,
+                        allOrigins
+                    )
+                )
+            }
+        }
+        if (shield.adBlockEnabled) {
+            runCatching {
+                handlers.add(
+                    WebViewCompat.addDocumentStartJavaScript(
+                        webView,
+                        AntiFingerprintScripts.DYNAMIC_AD_CLEANER_SCRIPT,
+                        allOrigins
+                    )
+                )
+            }
+        }
+        if (handlers.isNotEmpty()) {
+            attachedScripts[webView] = handlers
+        }
     }
 
     fun loadUrlWithPrivacyHeaders(webView: WebView, url: String) {
