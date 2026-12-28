@@ -7,7 +7,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedWriter
 import java.io.File
-import java.io.FileWriter
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -87,7 +86,7 @@ class FilterUpdater(
             val tempFile = File(filterDir, "community_filters.tmp")
             var fetchedSources = 0
 
-            BufferedWriter(FileWriter(tempFile, Charsets.UTF_8)).use { writer ->
+            tempFile.bufferedWriter(Charsets.UTF_8).use { writer ->
                 for (source in COMMUNITY_SOURCES) {
                     val written = streamSourceToWriter(source, writer)
                     if (written) {
