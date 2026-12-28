@@ -112,7 +112,7 @@ object WebViewFactory {
         browserSettings: BrowserSettings,
         shield: ShieldState
     ) {
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_JAVASCRIPT)) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             return
         }
         val existing = attachedScripts.remove(webView)
