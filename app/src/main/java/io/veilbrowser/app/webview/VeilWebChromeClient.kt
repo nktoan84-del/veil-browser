@@ -1,6 +1,8 @@
 package io.veilbrowser.app.webview
 
+import android.graphics.Bitmap
 import android.net.Uri
+import android.view.View
 import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -14,11 +16,14 @@ interface VeilChromeCallbacks {
         filePathCallback: ValueCallback<Array<Uri>>,
         fileChooserParams: WebChromeClient.FileChooserParams
     ): Boolean
+    fun onEnterFullscreen(view: View, callback: WebChromeClient.CustomViewCallback)
+    fun onExitFullscreen()
 }
 
 /**
  * Privacy-hardened WebChromeClient.
- * Denies geolocation, camera, microphone, MIDI, and protected media permissions by default.
+ * Denies geolocation, camera, microphone, MIDI, and protected media permissions by default
+ * while supporting HTML5 fullscreen video playback and file uploads.
  */
 class VeilWebChromeClient(
     private val tabId: String,
@@ -33,6 +38,20 @@ class VeilWebChromeClient(
         if (!title.isNullOrBlank()) {
             callbacks.onTitleChanged(tabId, title)
         }
+    }
+
+    override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+        if (view == null || callback == null) return
+        callbacks.onEnterFullscreen(view, callback)
+    }
+
+    override fun onHideCustomView() {
+        callbacks.onExitFullscreen()
+    }
+
+    override fun getDefaultVideoPoster(): Bitmap {
+        // Avoid Android WebView's default grey placeholder graphic before video posters load
+        return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
     }
 
     override fun onGeolocationPermissionsShowPrompt(

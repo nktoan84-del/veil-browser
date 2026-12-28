@@ -2,14 +2,19 @@ package io.veilbrowser.app.ui
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.DownloadListener
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
@@ -64,6 +69,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import io.veilbrowser.app.model.PendingExternalIntent
 import io.veilbrowser.app.model.TabState
 import io.veilbrowser.app.privacy.AdBlockEngine
@@ -91,6 +98,8 @@ class MainActivity : ComponentActivity() {
     private val viewModel: BrowserViewModel by viewModels()
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var fullscreenContainer: FrameLayout? = null
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -119,6 +128,10 @@ class MainActivity : ComponentActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (fullscreenContainer != null) {
+                    exitFullscreen()
+                    return
+                }
                 val state = viewModel.uiState.value
                 when {
                     state.showSettings -> viewModel.closeSettings()
@@ -245,6 +258,70 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onDestroy() {
+        exitFullscreen()
+        super.onDestroy()
+    }
+
+    private fun enterFullscreen(customView: View, callback: WebChromeClient.CustomViewCallback) {
+        if (fullscreenContainer != null) {
+            exitFullscreen()
+        }
+
+        fullscreenCallback = callback
+        (customView.parent as? ViewGroup)?.removeView(customView)
+
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(AndroidColor.BLACK)
+            keepScreenOn = true
+            addView(
+                customView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+
+        val decor = window.decorView as ViewGroup
+        decor.addView(
+            container,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        fullscreenContainer = container
+
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        WindowInsetsControllerCompat(window, decor).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    }
+
+    private fun exitFullscreen() {
+        val container = fullscreenContainer
+        val callback = fullscreenCallback
+        fullscreenContainer = null
+        fullscreenCallback = null
+
+        if (container != null) {
+            runCatching {
+                container.removeAllViews()
+                (window.decorView as? ViewGroup)?.removeView(container)
+            }
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            WindowInsetsControllerCompat(window, window.decorView).show(
+                WindowInsetsCompat.Type.systemBars()
+            )
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+
+        runCatching { callback?.onCustomViewHidden() }
+    }
+
     private val chromeCallbacks = object : VeilChromeCallbacks {
         override fun onProgressChanged(tabId: String, progress: Int) {
             viewModel.onChromeProgressChanged(tabId, progress)
@@ -267,6 +344,14 @@ class MainActivity : ComponentActivity() {
                 this@MainActivity.filePathCallback = null
                 false
             }
+        }
+
+        override fun onEnterFullscreen(view: View, callback: WebChromeClient.CustomViewCallback) {
+            runOnUiThread { enterFullscreen(view, callback) }
+        }
+
+        override fun onExitFullscreen() {
+            runOnUiThread { exitFullscreen() }
         }
     }
 
